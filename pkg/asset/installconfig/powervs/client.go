@@ -70,6 +70,7 @@ type API interface {
 	// Data Center
 	GetDatacenterCapabilities(ctx context.Context, region string) (map[string]bool, error)
 	GetDatacenterSupportedSystems(ctx context.Context, region string) ([]string, error)
+	GetSystemPools(ctx context.Context, cloudInstanceID string) (models.SystemPools, error)
 
 	// API
 	GetAuthenticatorAPIKeyDetails(ctx context.Context) (*iamidentityv1.APIKey, error)
@@ -1434,6 +1435,21 @@ func (c *Client) GetDatacenterSupportedSystems(ctx context.Context, region strin
 	}
 
 	return datacenter.CapabilitiesDetails.SupportedSystems.General, nil
+}
+
+// GetSystemPools retrieves the available system pools for the given cloud instance (PowerVS workspace).
+func (c *Client) GetSystemPools(ctx context.Context, cloudInstanceID string) (models.SystemPools, error) {
+	if c.BXCli.PISession == nil {
+		if err := c.BXCli.NewPISession(c.ServiceEndpoints); err != nil {
+			return nil, fmt.Errorf("failed to initialize PISession in GetSystemPools: %w", err)
+		}
+	}
+	systemPoolClient := instance.NewIBMPISystemPoolClient(ctx, c.BXCli.PISession, cloudInstanceID)
+	systemPools, err := systemPoolClient.GetSystemPools()
+	if err != nil {
+		return nil, fmt.Errorf("failed to get system pools for cloud instance %s: %w", cloudInstanceID, err)
+	}
+	return systemPools, nil
 }
 
 // TransitGatewayNameToID checks to see if the name is an existing transit gateway name.

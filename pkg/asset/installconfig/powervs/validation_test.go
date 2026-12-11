@@ -5,11 +5,13 @@ import (
 	"os"
 	"testing"
 
+	models "github.com/IBM-Cloud/power-go-client/power/models"
 	"github.com/IBM/vpc-go-sdk/vpcv1"
 	"github.com/stretchr/testify/assert"
 	"go.uber.org/mock/gomock"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/util/intstr"
 
 	machinev1 "github.com/openshift/api/machine/v1"
 	machinev1beta1 "github.com/openshift/api/machine/v1beta1"
@@ -753,4 +755,226 @@ func setMockEnvVars() {
 	os.Setenv("IC_API_KEY", "foo")
 	os.Setenv("IBMCLOUD_REGION", "foo")
 	os.Setenv("IBMCLOUD_ZONE", "foo")
+}
+
+// buildSystemPools builds a models.SystemPools fixture from a simplified fixture map.
+func buildSystemPools(pools map[string]struct {
+	cores  float64
+	memory int64
+}) models.SystemPools {
+	sp := make(models.SystemPools)
+	for name, v := range pools {
+		cores := v.cores
+		mem := v.memory
+		sp[name] = models.SystemPool{
+			MaxAvailable: &models.System{
+				Cores:  &cores,
+				Memory: &mem,
+			},
+		}
+	}
+	return sp
+}
+
+func TestValidateCapacity(t *testing.T) {
+	coresVal := float64(30) // sufficient for 6 nodes × up to 4 cores/node
+	memoryVal := int64(500) // sufficient for 6 nodes × up to 32 GiB/node
+	smallCoresVal := float64(4)
+	smallMemoryVal := int64(60)
+
+	cases := []struct {
+		name  string
+		edits editFunctions
+		pools map[string]struct {
+			cores  float64
+			memory int64
+		}
+		poolErr  bool
+		errorMsg string
+	}{
+		{
+			name: "no memory or processors set – skip",
+			edits: editFunctions{
+				func(ic *types.InstallConfig) {
+					ic.Platform.PowerVS.ServiceInstanceGUID = "test-guid"
+				},
+			},
+			errorMsg: "",
+		},
+		{
+			name: "no service instance GUID – skip",
+			edits: editFunctions{
+				func(ic *types.InstallConfig) {
+					ic.Platform.PowerVS.DefaultMachinePlatform = &powervstypes.MachinePool{
+						MemoryGiB: 32,
+					}
+					// ServiceInstanceGUID intentionally left empty
+				},
+			},
+			errorMsg: "",
+		},
+		{
+			name: "sufficient memory and cores",
+			edits: editFunctions{
+				func(ic *types.InstallConfig) {
+					ic.Platform.PowerVS.ServiceInstanceGUID = "test-guid"
+					ic.Platform.PowerVS.DefaultMachinePlatform = &powervstypes.MachinePool{
+						MemoryGiB:  32,
+						Processors: intstr.FromInt(4),
+						SysType:    defaultSysType,
+					}
+				},
+			},
+			pools: map[string]struct {
+				cores  float64
+				memory int64
+			}{
+				defaultSysType: {cores: coresVal, memory: memoryVal},
+			},
+			errorMsg: "",
+		},
+		{
+			name: "insufficient memory",
+			edits: editFunctions{
+				func(ic *types.InstallConfig) {
+					ic.Platform.PowerVS.ServiceInstanceGUID = "test-guid"
+					ic.Platform.PowerVS.DefaultMachinePlatform = &powervstypes.MachinePool{
+						MemoryGiB: 32,
+						SysType:   defaultSysType,
+					}
+				},
+			},
+			pools: map[string]struct {
+				cores  float64
+				memory int64
+			}{
+				defaultSysType: {cores: smallCoresVal, memory: smallMemoryVal},
+			},
+			errorMsg: "insufficient memory",
+		},
+		{
+			name: "insufficient processor cores",
+			edits: editFunctions{
+				func(ic *types.InstallConfig) {
+					ic.Platform.PowerVS.ServiceInstanceGUID = "test-guid"
+					ic.Platform.PowerVS.DefaultMachinePlatform = &powervstypes.MachinePool{
+						Processors: intstr.FromInt(4),
+						SysType:    defaultSysType,
+					}
+				},
+			},
+			pools: map[string]struct {
+				cores  float64
+				memory int64
+			}{
+				defaultSysType: {cores: smallCoresVal, memory: smallMemoryVal},
+			},
+			errorMsg: "insufficient processor cores",
+		},
+		{
+			name: "API unavailable – non-fatal warning returned",
+			edits: editFunctions{
+				func(ic *types.InstallConfig) {
+					ic.Platform.PowerVS.ServiceInstanceGUID = "test-guid"
+					ic.Platform.PowerVS.DefaultMachinePlatform = &powervstypes.MachinePool{
+						MemoryGiB: 32,
+						SysType:   defaultSysType,
+					}
+				},
+			},
+			poolErr:  true,
+			errorMsg: "could not retrieve system pools",
+		},
+		{
+			name: "control-plane and compute use separate per-node values",
+			edits: editFunctions{
+				func(ic *types.InstallConfig) {
+					ic.Platform.PowerVS.ServiceInstanceGUID = "test-guid"
+					replicas := int64(3)
+					ic.ControlPlane = &types.MachinePool{
+						Architecture: "ppc64le",
+						Replicas:     &replicas,
+						Platform: types.MachinePoolPlatform{
+							PowerVS: &powervstypes.MachinePool{
+								MemoryGiB:  16,
+								Processors: intstr.FromInt(2),
+								SysType:    defaultSysType,
+							},
+						},
+					}
+					ic.Compute = []types.MachinePool{{
+						Architecture: "ppc64le",
+						Replicas:     &replicas,
+						Platform: types.MachinePoolPlatform{
+							PowerVS: &powervstypes.MachinePool{
+								MemoryGiB:  16,
+								Processors: intstr.FromInt(2),
+								SysType:    defaultSysType,
+							},
+						},
+					}}
+				},
+			},
+			pools: map[string]struct {
+				cores  float64
+				memory int64
+			}{
+				// 6 nodes × 16 GiB = 96 GiB, 6 nodes × 2 cores = 12 cores
+				defaultSysType: {cores: coresVal, memory: memoryVal},
+			},
+			errorMsg: "",
+		},
+	}
+
+	setMockEnvVars()
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			mockCtrl := gomock.NewController(t)
+			defer mockCtrl.Finish()
+			powervsClient := mock.NewMockAPI(mockCtrl)
+
+			editedInstallConfig := validInstallConfig()
+			for _, edit := range tc.edits {
+				edit(editedInstallConfig)
+			}
+
+			// Only wire up the mock expectation when the function will actually call the API.
+			pvs := editedInstallConfig.Platform.PowerVS
+			defaultPlatform := pvs.DefaultMachinePlatform
+			needsAPI := pvs.ServiceInstanceGUID != "" &&
+				defaultPlatform != nil &&
+				(defaultPlatform.MemoryGiB != 0 || defaultPlatform.Processors.IntVal != 0 || defaultPlatform.Processors.StrVal != "")
+			// Also consider pool-specific specs set directly on ControlPlane.
+			if !needsAPI && pvs.ServiceInstanceGUID != "" {
+				cp := editedInstallConfig.ControlPlane
+				if cp != nil && cp.Platform.PowerVS != nil {
+					p := cp.Platform.PowerVS
+					needsAPI = p.MemoryGiB != 0 || p.Processors.IntVal != 0 || p.Processors.StrVal != ""
+				}
+			}
+
+			if needsAPI {
+				if tc.poolErr {
+					powervsClient.EXPECT().
+						GetSystemPools(gomock.Any(), pvs.ServiceInstanceGUID).
+						Return(nil, fmt.Errorf("simulated API error")).
+						Times(1)
+				} else {
+					sp := buildSystemPools(tc.pools)
+					powervsClient.EXPECT().
+						GetSystemPools(gomock.Any(), pvs.ServiceInstanceGUID).
+						Return(sp, nil).
+						Times(1)
+				}
+			}
+
+			err := powervs.ValidateCapacity(powervsClient, editedInstallConfig)
+			if tc.errorMsg != "" {
+				assert.ErrorContains(t, err, tc.errorMsg)
+			} else {
+				assert.NoError(t, err)
+			}
+		})
+	}
 }

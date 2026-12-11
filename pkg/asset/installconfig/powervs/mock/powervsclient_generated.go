@@ -13,6 +13,7 @@ import (
 	context "context"
 	reflect "reflect"
 
+	models "github.com/IBM-Cloud/power-go-client/power/models"
 	dnssvcsv1 "github.com/IBM/networking-go-sdk/dnssvcsv1"
 	iamidentityv1 "github.com/IBM/platform-services-go-sdk/iamidentityv1"
 	resourcecontrollerv2 "github.com/IBM/platform-services-go-sdk/resourcecontrollerv2"
@@ -309,6 +310,21 @@ func (m *MockAPI) GetDatacenterSupportedSystems(ctx context.Context, region stri
 func (mr *MockAPIMockRecorder) GetDatacenterSupportedSystems(ctx, region any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetDatacenterSupportedSystems", reflect.TypeOf((*MockAPI)(nil).GetDatacenterSupportedSystems), ctx, region)
+}
+
+// GetSystemPools mocks base method.
+func (m *MockAPI) GetSystemPools(ctx context.Context, cloudInstanceID string) (models.SystemPools, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "GetSystemPools", ctx, cloudInstanceID)
+	ret0, _ := ret[0].(models.SystemPools)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// GetSystemPools indicates an expected call of GetSystemPools.
+func (mr *MockAPIMockRecorder) GetSystemPools(ctx, cloudInstanceID any) *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "GetSystemPools", reflect.TypeOf((*MockAPI)(nil).GetSystemPools), ctx, cloudInstanceID)
 }
 
 // GetPublicGatewayByVPC mocks base method.

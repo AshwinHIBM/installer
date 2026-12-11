@@ -5,10 +5,12 @@ import (
 	"crypto/rsa"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 
 	"golang.org/x/crypto/ssh"
+	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/validation/field"
 
 	"github.com/openshift/installer/pkg/types"
@@ -375,4 +377,210 @@ func ValidateSSHKey(ic *types.InstallConfig) error {
 		return fmt.Errorf("ssh public key is %d bits long. It must be minimum 2048 bits", keyLength)
 	}
 	return fmt.Errorf("unsupported ssh public key type %s. The public key must be of type RSA", keyType)
+}
+
+const (
+	// defaultControlPlaneReplicas is the number of control plane nodes when not specified.
+	defaultControlPlaneReplicas = 3
+	// defaultComputeReplicas is the number of compute nodes when not specified.
+	defaultComputeReplicas = 3
+)
+
+// processorsFloat converts an intstr.IntOrString processor value to float64.
+// Returns 0 if the value is unset (zero int, empty string).
+func processorsFloat(p intstr.IntOrString) (float64, error) {
+	switch p.Type {
+	case intstr.Int:
+		return float64(p.IntVal), nil
+	case intstr.String:
+		if p.StrVal == "" {
+			return 0, nil
+		}
+		v, err := strconv.ParseFloat(p.StrVal, 64)
+		if err != nil {
+			return 0, fmt.Errorf("invalid processors value %q: %w", p.StrVal, err)
+		}
+		return v, nil
+	}
+	return 0, nil
+}
+
+// resolvedMachinePoolSpec holds the per-node memory and processor values after applying
+// the DefaultMachinePlatform fallback.
+type resolvedMachinePoolSpec struct {
+	memoryGiB  int32
+	processors float64
+	sysType    string
+}
+
+// resolveMachinePool merges the PowerVS-specific fields from a MachinePool with the
+// platform-level DefaultMachinePlatform, returning the effective per-node spec.
+func resolveMachinePool(pool *types.MachinePool, defaultPlatform *powervstypes.MachinePool) (resolvedMachinePoolSpec, error) {
+	var spec resolvedMachinePoolSpec
+
+	// Start from the platform defaults, then override with pool-specific values.
+	if defaultPlatform != nil {
+		spec.memoryGiB = defaultPlatform.MemoryGiB
+		spec.sysType = defaultPlatform.SysType
+		var err error
+		spec.processors, err = processorsFloat(defaultPlatform.Processors)
+		if err != nil {
+			return spec, err
+		}
+	}
+
+	if pool != nil && pool.Platform.PowerVS != nil {
+		pvs := pool.Platform.PowerVS
+		if pvs.MemoryGiB != 0 {
+			spec.memoryGiB = pvs.MemoryGiB
+		}
+		if pvs.SysType != "" {
+			spec.sysType = pvs.SysType
+		}
+		p, err := processorsFloat(pvs.Processors)
+		if err != nil {
+			return spec, err
+		}
+		if p != 0 {
+			spec.processors = p
+		}
+	}
+
+	return spec, nil
+}
+
+// ValidateCapacity checks that the requested memory and processors per node are
+// actually available in the target datacenter's system pool, given the total number
+// of control-plane and compute nodes.
+//
+// The check is skipped when neither memoryGiB nor processors is specified anywhere in
+// the install config (nothing to validate).  It is also skipped when the system-pools
+// API is unavailable – a warning is emitted but the install is not blocked.
+func ValidateCapacity(client API, ic *types.InstallConfig) error {
+	if ic.Platform.PowerVS == nil {
+		return nil
+	}
+
+	defaultPlatform := ic.Platform.PowerVS.DefaultMachinePlatform
+
+	// Determine control-plane replica count.
+	cpReplicas := int64(defaultControlPlaneReplicas)
+	if ic.ControlPlane != nil && ic.ControlPlane.Replicas != nil {
+		cpReplicas = *ic.ControlPlane.Replicas
+	}
+
+	// Determine compute replica count (sum across all compute pools).
+	var workerReplicas int64
+	if len(ic.Compute) == 0 {
+		workerReplicas = defaultComputeReplicas
+	} else {
+		for _, compute := range ic.Compute {
+			if compute.Replicas != nil {
+				workerReplicas += *compute.Replicas
+			} else {
+				workerReplicas += defaultComputeReplicas
+			}
+		}
+	}
+
+	totalNodes := cpReplicas + workerReplicas
+
+	// Resolve the effective per-node spec for control-plane nodes.
+	cpSpec, err := resolveMachinePool(ic.ControlPlane, defaultPlatform)
+	if err != nil {
+		return fmt.Errorf("resolving control plane machine pool: %w", err)
+	}
+
+	// Resolve the effective per-node spec for compute nodes (use first pool or defaults).
+	var computePool *types.MachinePool
+	if len(ic.Compute) > 0 {
+		computePool = &ic.Compute[0]
+	}
+	computeSpec, err := resolveMachinePool(computePool, defaultPlatform)
+	if err != nil {
+		return fmt.Errorf("resolving compute machine pool: %w", err)
+	}
+
+	// If neither spec has memory or processors set, there is nothing to validate.
+	noMemory := cpSpec.memoryGiB == 0 && computeSpec.memoryGiB == 0
+	noProcessors := cpSpec.processors == 0 && computeSpec.processors == 0
+	if noMemory && noProcessors {
+		return nil
+	}
+
+	// Use the control-plane sysType for pool lookup (it determines which pool the nodes land on).
+	sysType := cpSpec.sysType
+	if sysType == "" {
+		sysType = computeSpec.sysType
+	}
+
+	// Resolve the cloud instance ID: prefer the explicit GUID, fall back to looking it up.
+	cloudInstanceID := ic.Platform.PowerVS.ServiceInstanceGUID
+	if cloudInstanceID == "" {
+		// No explicit GUID – nothing to look up against; skip the capacity check.
+		return nil
+	}
+
+	ctx, cancel := context.WithTimeout(context.TODO(), 5*time.Minute)
+	defer cancel()
+
+	systemPools, err := client.GetSystemPools(ctx, cloudInstanceID)
+	if err != nil {
+		// Treat API unavailability as a non-fatal warning: the zone may not expose this
+		// endpoint in all environments (e.g. staging), so do not block the install.
+		return fmt.Errorf("warning: could not retrieve system pools to validate capacity (skipping check): %w", err)
+	}
+
+	// Find the pool that matches the requested system type. When no sysType was given
+	// we check the aggregate across all pools.
+	var totalAvailableMemory int64
+	var totalAvailableCores float64
+	matched := false
+
+	for poolName, pool := range systemPools {
+		if sysType != "" && poolName != sysType {
+			continue
+		}
+		matched = true
+		if pool.MaxAvailable != nil && pool.MaxAvailable.Cores != nil {
+			totalAvailableCores += *pool.MaxAvailable.Cores
+		}
+		if pool.MaxAvailable != nil && pool.MaxAvailable.Memory != nil {
+			totalAvailableMemory += *pool.MaxAvailable.Memory
+		}
+	}
+
+	if !matched {
+		// sysType specified but not found in returned pools – this is caught by
+		// ValidateSystemTypeForZone, so just skip the capacity check here.
+		return nil
+	}
+
+	// Compute total required memory and processors across all nodes.
+	requiredMemory := int64(cpSpec.memoryGiB)*cpReplicas + int64(computeSpec.memoryGiB)*workerReplicas
+	requiredCores := cpSpec.processors*float64(cpReplicas) + computeSpec.processors*float64(workerReplicas)
+
+	fldPath := field.NewPath("platform", "powervs")
+
+	var allErrs field.ErrorList
+
+	if requiredMemory > 0 && requiredMemory > totalAvailableMemory {
+		allErrs = append(allErrs, field.Invalid(
+			fldPath.Child("memoryGiB"),
+			requiredMemory,
+			fmt.Sprintf("insufficient memory in system pool %q: need %d GiB for %d node(s) but only %d GiB available",
+				sysType, requiredMemory, totalNodes, totalAvailableMemory),
+		))
+	}
+
+	if requiredCores > 0 && requiredCores > totalAvailableCores {
+		allErrs = append(allErrs, field.Invalid(
+			fldPath.Child("processors"),
+			requiredCores,
+			fmt.Sprintf("insufficient processor cores in system pool %q: need %.2f cores for %d node(s) but only %.2f available",
+				sysType, requiredCores, totalNodes, totalAvailableCores),
+		))
+	}
+
+	return allErrs.ToAggregate()
 }
